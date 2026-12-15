@@ -1,0 +1,38 @@
+# --- Operating system files ---
+Thumbs.db
+ehthumbs.db
+desktop.ini
+$RECYCLE.BIN/
+.DS_Store
+._*
+
+# --- Editors / IDEs ---
+.vscode/
+.idea/
+*.swp
+*~
+
+# --- Secrets and local config (never commit) ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# --- Dependencies and build output (if a build step is added later) ---
+node_modules/
+dist/
+build/
+.cache/
+
+# --- Logs and reports ---
+*.log
+npm-debug.log*
+firebase-debug.log
+lighthouse-report*.json
+lighthouse-report*.html
+
+# --- Hosting tool state ---
+.firebase/
+.vercel/
+.netlify/
