@@ -36,3 +36,6 @@ lighthouse-report*.html
 .firebase/
 .vercel/
 .netlify/
+
+# --- Booking data from server/server.js (patient details: never commit) ---
+server/data/

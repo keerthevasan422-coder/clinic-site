@@ -298,6 +298,8 @@
     }
     .field input:focus { outline: none; border-color: var(--teal-600); box-shadow: 0 0 0 4px rgba(12,131,126,.15); }
     .form-hint { margin-top: 12px; min-height: 20px; font-size: 13px; color: var(--danger); }
+    /* Honeypot: off-screen for people and screen readers; bots that fill every field still see it */
+    .hp-field { position: absolute; left: -9999px; width: 1px; height: 1px; overflow: hidden; }
     .btn-book { width: 100%; margin-top: 8px; min-height: 52px; font-size: 16px; font-weight: 700; }
     .btn-book:disabled { background: var(--navy-300); box-shadow: none; cursor: not-allowed; }
     .success { text-align: center; padding: 16px 0; }
@@ -495,7 +497,7 @@
           <p class="eyebrow">Online appointments</p>
           <h2 class="heading">Book your consultation</h2>
           <p>Choose a doctor, pick a free slot and get your appointment ID instantly. Only genuinely free slots are shown.</p>
-          <p class="demo-note">Demo: bookings on this page are not saved. Connect it to the full website's booking system to go live.</p>
+          <p class="demo-note">Bookings are saved when the site runs with its server (node server/server.js). On plain static hosting this form stays a demo and saves nothing.</p>
         </div>
 
         <div class="booking-card">
@@ -518,6 +520,10 @@
               <label class="field">Mobile number
                 <input id="patientMobile" type="tel" inputmode="numeric" placeholder="98765 43210" autocomplete="tel-national">
               </label>
+            </div>
+            <!-- Honeypot: hidden from people. A bot that fills in every field fills this too, and the server ignores that booking. -->
+            <div class="hp-field" aria-hidden="true">
+              <label>Website <input id="website" name="website" tabindex="-1" autocomplete="off"></label>
             </div>
             <p class="form-hint" id="formHint" aria-live="polite"></p>
             <button type="button" class="btn btn-primary btn-book" id="bookBtn" disabled>Confirm appointment</button>
@@ -681,15 +687,58 @@
     $("patientName").addEventListener("input", validate);
     $("patientMobile").addEventListener("input", validate);
 
-    $("bookBtn").addEventListener("click", () => {
-      const date = dates[state.day];
-      $("appointmentId").textContent = makeAppointmentId(date);
+    // Date -> "2026-12-19" in the visitor's local calendar
+    function toYmd(d) {
+      return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+    }
+
+    function showSuccess(id, date) {
+      $("appointmentId").textContent = id;
       $("successSummary").textContent =
         DOCTORS[state.doctor] + " · " + date.toDateString() + " · " + formatTime(TIMES[state.slot]);
       $("bookingForm").hidden = true;
       $("bookingSuccess").hidden = false;
-      // In the full website, this is where the form is sent to the server:
-      // fetch("/api/appointments", { method: "POST", ... })
+    }
+
+    // Send the booking to server/server.js (POST /api/appointments)
+    $("bookBtn").addEventListener("click", async () => {
+      const date = dates[state.day];
+      const booking = {
+        doctor: DOCTORS[state.doctor],
+        date: toYmd(date),
+        time: TIMES[state.slot],
+        name: $("patientName").value.trim(),
+        mobile: $("patientMobile").value,
+        website: $("website").value,          // honeypot: stays empty for people
+      };
+      $("bookBtn").disabled = true;
+      $("formHint").textContent = "Booking…";
+
+      let res;
+      try {
+        res = await fetch("/api/appointments", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(booking),
+        });
+      } catch {
+        // Opened straight from disk (file://): there's no server, so keep the old demo behaviour
+        if (location.protocol === "file:") return showSuccess(makeAppointmentId(date), date);
+        $("formHint").textContent = "We couldn't reach the clinic. Please check your connection or call us.";
+        $("bookBtn").disabled = false;
+        return;
+      }
+
+      // Static hosting has no booking API (404/405): the page stays a demo
+      if (res.status === 404 || res.status === 405) return showSuccess(makeAppointmentId(date), date);
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        $("formHint").textContent = data.error || "Booking failed. Please try again or call the clinic.";
+        $("bookBtn").disabled = false;
+        return;
+      }
+      showSuccess(data.id, date);
     });
 
     $("bookAgain").addEventListener("click", () => {
