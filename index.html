@@ -273,7 +273,6 @@
     .booking-intro .eyebrow { color: var(--teal-300); }
     .booking-intro .heading { color: #fff; }
     .booking-intro p { margin-top: 16px; font-size: 17px; line-height: 1.6; color: var(--navy-200); }
-    .booking-intro .demo-note { margin-top: 24px; font-size: 13px; color: var(--navy-300); }
     .booking-card { flex: 2 1 560px; min-width: 0; background: #fff; border-radius: var(--radius-lg); padding: 32px; }
     .step-label { margin-top: 24px; font-size: 13px; font-weight: 700; color: var(--navy-400); }
     .step-label:first-child { margin-top: 0; }
@@ -497,7 +496,6 @@
           <p class="eyebrow">Online appointments</p>
           <h2 class="heading">Book your consultation</h2>
           <p>Choose a doctor, pick a free slot and get your appointment ID instantly. Only genuinely free slots are shown.</p>
-          <p class="demo-note">Bookings are saved when the site runs with its server (node server/server.js). On plain static hosting this form stays a demo and saves nothing.</p>
         </div>
 
         <div class="booking-card">
@@ -591,6 +589,8 @@
   <!-- ===================== JAVASCRIPT ===================== -->
   <script>
     // ---------- Settings: edit doctors and time slots here ----------
+    // The Apps Script web app that saves bookings (apps-script/booking/Code.gs)
+    const BOOKING_URL = "https://script.google.com/macros/s/AKfycby6fE6ugfCGOTFWYApj2sySIzzr8sKgQtNjSAFq7yJydMie9XaM8eRSJ8jTV9iDan1lzw/exec";
     const DOCTORS = ["Dr. Doctor Name", "Dr. Second Doctor"];
     const TIMES = ["09:30", "09:45", "10:00", "10:30", "11:15", "12:00",
                    "17:00", "17:30", "18:15", "19:00", "19:45", "20:15"];
@@ -673,17 +673,6 @@
       $("bookBtn").disabled = hint !== "";
     }
 
-    // Create an ID like APT-261209-K7Q2M
-    function makeAppointmentId(date) {
-      const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-      let code = "";
-      for (let i = 0; i < 5; i++) code += chars[Math.floor(Math.random() * chars.length)];
-      const ymd = String(date.getFullYear()).slice(2)
-        + String(date.getMonth() + 1).padStart(2, "0")
-        + String(date.getDate()).padStart(2, "0");
-      return "APT-" + ymd + "-" + code;
-    }
-
     $("patientName").addEventListener("input", validate);
     $("patientMobile").addEventListener("input", validate);
 
@@ -700,7 +689,7 @@
       $("bookingSuccess").hidden = false;
     }
 
-    // Send the booking to server/server.js (POST /api/appointments)
+    // Send the booking to the Google Sheet through Apps Script
     $("bookBtn").addEventListener("click", async () => {
       const date = dates[state.day];
       const booking = {
@@ -714,26 +703,23 @@
       $("bookBtn").disabled = true;
       $("formHint").textContent = "Booking…";
 
-      let res;
+      let data;
       try {
-        res = await fetch("/api/appointments", {
+        const res = await fetch(BOOKING_URL, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          // text/plain avoids a CORS preflight (OPTIONS) request, which Apps Script can't answer
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
           body: JSON.stringify(booking),
         });
+        data = await res.json();
       } catch {
-        // Opened straight from disk (file://): there's no server, so keep the old demo behaviour
-        if (location.protocol === "file:") return showSuccess(makeAppointmentId(date), date);
-        $("formHint").textContent = "We couldn't reach the clinic. Please check your connection or call us.";
+        $("formHint").textContent = "We couldn't confirm your booking. Please call the clinic to check.";
         $("bookBtn").disabled = false;
         return;
       }
 
-      // Static hosting has no booking API (404/405): the page stays a demo
-      if (res.status === 404 || res.status === 405) return showSuccess(makeAppointmentId(date), date);
-
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
+      // Apps Script always answers HTTP 200, so check "ok" instead of the status
+      if (!data.ok) {
         $("formHint").textContent = data.error || "Booking failed. Please try again or call the clinic.";
         $("bookBtn").disabled = false;
         return;
