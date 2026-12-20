@@ -3,19 +3,25 @@
  *
  * Setup (once):
  *   1. In the Google Sheet: Extensions → Apps Script. Paste this file over the empty Code.gs and save.
- *   2. Choose "setupSheet" in the toolbar, click Run, and allow access. It creates the tab.
+ *   2. Choose "setupSheet" in the toolbar, click Run, and allow access. It creates the
+ *      "Appointments" and "Dashboard" tabs. It's safe to run again: bookings are kept.
  *   3. Deploy → New deployment → Web app. Execute as: Me. Who has access: Anyone.
  *   4. Copy the /exec URL into index.html.
  *
- * After changing this code: Deploy → Manage deployments → Edit → Version: New version.
+ * After changing this code: run setupSheet again (Google also asks for any new permission), then
+ * Deploy → Manage deployments → Edit → Version: New version.
  * That keeps the same /exec URL.
  *
- * To cancel a booking, type "cancelled" in its status column: the slot becomes free again.
+ * To cancel a booking, choose "cancelled" in its status column: the slot becomes free again.
+ * "spam" frees the slot too.
  */
 
 // ---------- Settings: DOCTORS, TIMES and DAYS_AHEAD must match index.html ----------
 const SHEET_NAME = 'Appointments';
 const HEADERS = ['id', 'created_at', 'status', 'doctor', 'date', 'time', 'name', 'mobile'];
+const STATUSES = ['new', 'contacted', 'booked', 'done', 'spam', 'cancelled'];
+const FREE_STATUSES = ['cancelled', 'spam'];   // bookings with these don't hold their slot
+const DASHBOARD_NAME = 'Dashboard';
 const DOCTORS = ['Dr. Doctor Name', 'Dr. Second Doctor'];
 const TIMES = ['09:30', '09:45', '10:00', '10:30', '11:15', '12:00',
                '17:00', '17:30', '18:15', '19:00', '19:45', '20:15'];
@@ -50,10 +56,11 @@ function doPost(e) {
   if (!lock.tryLock(LOCK_WAIT_MS)) {
     return json_({ ok: false, error: 'The clinic is busy right now. Please try again in a minute.' });
   }
+  let id;
   try {
     const sheet = getSheet_();
     const rows = readBookings_(sheet);
-    const active = rows.filter((r) => r.status.trim().toLowerCase() !== 'cancelled');
+    const active = rows.filter((r) => !FREE_STATUSES.includes(r.status.trim().toLowerCase()));
 
     if (active.some((r) => r.doctor === b.doctor && r.date === b.date && r.time === b.time)) {
       return json_({ ok: false, error: 'Sorry, that slot was just booked. Please pick another time.' });
@@ -63,22 +70,24 @@ function doPost(e) {
       return json_({ ok: false, error: 'This number already has several bookings. Please call the clinic.' });
     }
 
-    let id;
     do { id = makeId_(b.date); } while (rows.some((r) => r.id === id));
 
     const rowNumber = sheet.getLastRow() + 1;
     if (rowNumber > sheet.getMaxRows()) sheet.insertRowsAfter(sheet.getMaxRows(), 100);
     sheet.getRange(rowNumber, 1, 1, HEADERS.length)
       .setNumberFormat('@')   // plain text: keeps "2026-12-20" and "09:30" exactly as written
-      .setValues([[id, now.toISOString(), 'new', b.doctor, b.date, b.time, safeText_(b.name), b.mobile]]);
+      .setValues([[id, timestamp_(now), 'new', b.doctor, b.date, b.time, safeText_(b.name), b.mobile]]);
     SpreadsheetApp.flush();   // finish writing before the next booking reads the sheet
-    return json_({ ok: true, id: id });
   } catch (err) {
     console.error('Booking failed: ' + err.message);   // never log patient details
     return json_({ ok: false, error: 'We could not save your booking. Please call the clinic.' });
   } finally {
     lock.releaseLock();
   }
+
+  // The booking is saved and the lock is free: a slow or failed email can't undo it or hold others up.
+  notifyClinic_(id, b);
+  return json_({ ok: true, id: id });
 }
 
 // ---------- GET: health check. It never returns bookings, because this URL is public ----------
@@ -89,10 +98,39 @@ function doGet() {
 // ---------- Run once by hand from the editor ----------
 function setupSheet() {
   const book = SpreadsheetApp.getActiveSpreadsheet();
+  book.setSpreadsheetTimeZone(TIMEZONE);   // so TODAY() in the Dashboard means today in India
+
   const sheet = book.getSheetByName(SHEET_NAME) || book.insertSheet(SHEET_NAME);
   sheet.getRange(1, 1, sheet.getMaxRows(), HEADERS.length).setNumberFormat('@');
   sheet.getRange(1, 1, 1, HEADERS.length).setValues([HEADERS]).setFontWeight('bold');
   sheet.setFrozenRows(1);
+
+  // Dropdown on the status column
+  const bodyRows = sheet.getMaxRows() - 1;
+  const dropdown = SpreadsheetApp.newDataValidation()
+    .requireValueInList(STATUSES, true).setAllowInvalid(false).build();
+  sheet.getRange(2, HEADERS.indexOf('status') + 1, bodyRows, 1).setDataValidation(dropdown);
+
+  // Highlight "new" rows. This replaces any other conditional formatting on the tab.
+  const highlight = SpreadsheetApp.newConditionalFormatRule()
+    .whenFormulaSatisfied('=$C2="new"').setBackground('#fff2cc')
+    .setRanges([sheet.getRange(2, 1, bodyRows, HEADERS.length)]).build();
+  sheet.setConditionalFormatRules([highlight]);
+
+  setupDashboard_(book);
+}
+
+// Live counts. created_at starts with the date, so today's enquiries begin with "2026-12-20".
+function setupDashboard_(book) {
+  const board = book.getSheetByName(DASHBOARD_NAME) || book.insertSheet(DASHBOARD_NAME);
+  const rows = [
+    ['Enquiries today', '=COUNTIF(' + SHEET_NAME + '!B:B, TEXT(TODAY(), "yyyy-mm-dd") & "*")'],
+    ['', ''],
+    ['Status', 'Count'],
+  ].concat(STATUSES.map((status) => [status, '=COUNTIF(' + SHEET_NAME + '!C:C, "' + status + '")']));
+  board.getRange(1, 1, rows.length, 2).setValues(rows);
+  board.getRange(1, 1, 1, 2).setFontWeight('bold');
+  board.getRange(3, 1, 1, 2).setFontWeight('bold');
 }
 
 // ---------- Helpers (the trailing _ makes them private) ----------
@@ -106,6 +144,21 @@ function getSheet_() {
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_NAME);
   if (!sheet) throw new Error('No "' + SHEET_NAME + '" tab. Run setupSheet first.');
   return sheet;
+}
+
+// Email the owner of this script. It never throws, because the booking is already saved.
+// The patient's name and mobile stay in the sheet, not in the email.
+function notifyClinic_(id, b) {
+  try {
+    MailApp.sendEmail({
+      to: Session.getEffectiveUser().getEmail(),   // the account that deployed the web app
+      subject: 'New appointment ' + id,
+      body: b.doctor + '\n' + b.date + ' at ' + b.time + '\n\nOpen the sheet for the patient details:\n' +
+        SpreadsheetApp.getActiveSpreadsheet().getUrl(),
+    });
+  } catch (err) {
+    console.error('Email failed for ' + id + ': ' + err.message);   // see Apps Script → Executions
+  }
 }
 
 // Every saved row as an object: { id, created_at, status, doctor, ... }
@@ -155,6 +208,11 @@ function safeText_(text) {
 // Date -> "2026-12-19" on the clinic's calendar
 function today_(date) {
   return Utilities.formatDate(date, TIMEZONE, 'yyyy-MM-dd');
+}
+
+// Date -> "2026-12-19T18:58:50+05:30" (clinic time)
+function timestamp_(date) {
+  return Utilities.formatDate(date, TIMEZONE, "yyyy-MM-dd'T'HH:mm:ssXXX");
 }
 
 // APT-261219-K7Q2M: the appointment date + 5 random characters
