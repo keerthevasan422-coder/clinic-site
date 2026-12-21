@@ -7,6 +7,13 @@
  *      "Appointments" and "Dashboard" tabs. It's safe to run again: bookings are kept.
  *   3. Deploy → New deployment → Web app. Execute as: Me. Who has access: Anyone.
  *   4. Copy the /exec URL into index.html.
+ *   5. Optional Telegram alert for each booking: Project Settings (gear icon) → Script Properties →
+ *      add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID. Then choose "testTelegram" and click Run.
+ *      The alert holds the name, doctor, date and the last 4 digits of the mobile only.
+ *
+ * Telegram alert, if it fails: the booking is still saved and the patient still sees their ID.
+ * The failure is logged under Executions with the booking ID and reason, never the token.
+ * Apps Script can't set a timeout on UrlFetchApp, so if Telegram is slow the patient waits for it.
  *
  * After changing this code: run setupSheet again (Google also asks for any new permission), then
  * Deploy → Manage deployments → Edit → Version: New version.
@@ -16,7 +23,7 @@
  * "spam" frees the slot too.
  */
 
-// ---------- Settings: DOCTORS, TIMES and DAYS_AHEAD must match index.html ----------
+// ---------- Settings: DOCTORS, TIMES, DAYS_AHEAD and SUNDAY_CLOSES must match index.html ----------
 const SHEET_NAME = 'Appointments';
 const HEADERS = ['id', 'created_at', 'status', 'doctor', 'date', 'time', 'name', 'mobile'];
 const STATUSES = ['new', 'contacted', 'booked', 'done', 'spam', 'cancelled'];
@@ -26,6 +33,7 @@ const DOCTORS = ['Dr. Doctor Name', 'Dr. Second Doctor'];
 const TIMES = ['09:30', '09:45', '10:00', '10:30', '11:15', '12:00',
                '17:00', '17:30', '18:15', '19:00', '19:45', '20:15'];
 const DAYS_AHEAD = 7;                 // today + the next 6 days
+const SUNDAY_CLOSES = '13:00';        // Sunday slots must start before this
 const MAX_UPCOMING_PER_MOBILE = 4;    // one number can't fill the whole calendar
 const TIMEZONE = 'Asia/Kolkata';
 const LOCK_WAIT_MS = 10000;
@@ -85,8 +93,10 @@ function doPost(e) {
     lock.releaseLock();
   }
 
-  // The booking is saved and the lock is free: a slow or failed email can't undo it or hold others up.
+  // The booking is saved and the lock is free: a slow or failed email or Telegram message can't undo it
+  // or hold others up. Both helpers catch their own errors, so the patient always gets ok: true here.
   notifyClinic_(id, b);
+  sendTelegramAlert_(id, b);
   return json_({ ok: true, id: id });
 }
 
@@ -161,6 +171,51 @@ function notifyClinic_(id, b) {
   }
 }
 
+// "New enquiry: Asha Rao, Dr. Doctor Name, 2026-12-30 (mobile ending 3210)". Only the last 4 digits.
+function telegramText_(b) {
+  return 'New enquiry: ' + b.name + ', ' + b.doctor + ', ' + b.date + ' (mobile ending ' + b.mobile.slice(-4) + ')';
+}
+
+// Send the Telegram alert. Returns true when Telegram accepted it. It never throws, because the
+// booking is already saved. Settings live in Script Properties (Apps Script has no environment
+// variables): TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID. If either is missing, alerts are off.
+function sendTelegramAlert_(id, b) {
+  const props = PropertiesService.getScriptProperties();
+  const token = (props.getProperty('TELEGRAM_BOT_TOKEN') || '').trim();
+  const chatId = (props.getProperty('TELEGRAM_CHAT_ID') || '').trim();
+  if (!token || !chatId) return false;
+
+  try {
+    const res = UrlFetchApp.fetch('https://api.telegram.org/bot' + token + '/sendMessage', {
+      method: 'post',
+      contentType: 'application/json',
+      // Plain text (no parse_mode), so a name with * or _ or < can't break the message
+      payload: JSON.stringify({ chat_id: chatId, text: telegramText_(b) }),
+      muteHttpExceptions: true,   // a 4xx/5xx comes back as a response instead of an error
+    });
+    const status = res.getResponseCode();
+    if (status === 200) return true;
+    let detail = '';
+    try { detail = String(JSON.parse(res.getContentText()).description || ''); } catch (e) { /* not JSON */ }
+    console.error('Telegram alert failed for ' + id + ': HTTP ' + status + (detail ? ' (' + hideToken_(detail, token) + ')' : ''));
+    return false;
+  } catch (err) {
+    // UrlFetchApp's error text can quote the URL, and the URL holds the token: hide it
+    console.error('Telegram alert failed for ' + id + ': ' + hideToken_(String(err && err.message), token));
+    return false;
+  }
+}
+
+function hideToken_(text, token) {
+  return text.split(token).join('[token hidden]').slice(0, 200);
+}
+
+// Run by hand from the editor to check the Telegram settings. Sends a made-up booking, no patient data.
+function testTelegram() {
+  const sent = sendTelegramAlert_('TEST', { name: 'Test Patient', doctor: DOCTORS[0], date: today_(new Date()), mobile: '0000000000' });
+  console.log(sent ? 'Telegram test message sent.' : 'Not sent: check TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in Script Properties, and the log above.');
+}
+
 // Every saved row as an object: { id, created_at, status, doctor, ... }
 function readBookings_(sheet) {
   const count = sheet.getLastRow() - 1;
@@ -187,9 +242,16 @@ function validate_(data, now) {
     allowedDates.push(today_(new Date(now.getTime() + i * 24 * 60 * 60 * 1000)));
   }
   if (!allowedDates.includes(data.date)) return { error: 'Choose a date within the next week.' };
+  // A plain "2027-01-03" is read as UTC, so ask for the UTC weekday
+  if (data.time >= SUNDAY_CLOSES && new Date(data.date).getUTCDay() === 0) {
+    return { error: 'The clinic closes at 1 PM on Sundays. Pick a morning slot.' };
+  }
   if (data.date === allowedDates[0] && data.time <= Utilities.formatDate(now, TIMEZONE, 'HH:mm')) {
     return { error: 'That time has already passed today. Pick a later slot.' };
   }
+
+  // Only a real true counts: "false", "yes" and 1 are not consent.
+  if (data.consent !== true) return { error: 'Please agree to the clinic using your details for this booking.' };
 
   return { booking: { doctor: data.doctor, date: data.date, time: data.time, name: name, mobile: mobile } };
 }

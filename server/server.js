@@ -1,7 +1,9 @@
 // server/server.js: the clinic website's server.
 //
-//   Start it from the clinic-site folder:   node server/server.js
-//   Turn on the admin list:                 $env:ADMIN_TOKEN = "some-long-secret"; node server/server.js
+//   Start it from the clinic-site folder:   npm start
+//     (runs: node --env-file=.env server/server.js, so copy .env.example to .env first)
+//   Turn on the admin list:                 set ADMIN_TOKEN in .env
+//   Turn on Telegram alerts:                set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env
 //
 // It does two jobs:
 //   1. Sends the website's files (index.html, robots.txt, ...) to the browser.
@@ -16,6 +18,8 @@ const http = require('node:http');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const validateBooking = require('./validate.js');
+const telegram = require('./telegram.js');
 
 // ============================================================
 // 1. SETTINGS
@@ -24,14 +28,9 @@ const PORT = Number(process.env.PORT) || 3000;
 const SITE_DIR = path.join(__dirname, '..');                 // the folder that holds index.html
 const DATA_FILE = path.join(__dirname, 'data', 'appointments.json');
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';           // empty = admin list switched off
+const TELEGRAM = telegram.configFromEnv();                   // null = Telegram alerts switched off
 const MAX_BODY_BYTES = 10 * 1024;                            // a booking is tiny; refuse anything over 10 KB
 const RATE_LIMIT = { max: 5, windowMs: 10 * 60 * 1000 };     // 5 booking attempts per IP per 10 minutes
-
-// These must match DOCTORS, TIMES and DAYS_AHEAD in index.html.
-const DOCTORS = ['Dr. Doctor Name', 'Dr. Second Doctor'];
-const TIMES = ['09:30', '09:45', '10:00', '10:30', '11:15', '12:00',
-               '17:00', '17:30', '18:15', '19:00', '19:45', '20:15'];
-const DAYS_AHEAD = 7;
 
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
@@ -131,46 +130,8 @@ function readJsonBody(req) {
 }
 
 // ============================================================
-// 4. VALIDATION: never trust what the browser sends
+// 4. VALIDATION: see validate.js
 // ============================================================
-// Accepts 9876543210, 98765 43210, +91 98765 43210, 09876543210. Returns 10 digits or null.
-function normalizeMobile(value) {
-  const digits = value.replace(/\D/g, '').replace(/^(91|0)(?=\d{10}$)/, '');
-  return /^[6-9]\d{9}$/.test(digits) ? digits : null;
-}
-
-function validateBooking(body) {
-  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
-    return { errors: ['The booking must be a JSON object'] };
-  }
-  const errors = [];
-
-  const name = typeof body.name === 'string' ? body.name.trim().replace(/\s+/g, ' ') : '';
-  if (name.length < 2 || name.length > 80) errors.push("Enter the patient's full name (2–80 characters).");
-
-  const mobile = typeof body.mobile === 'string' ? normalizeMobile(body.mobile) : null;
-  if (!mobile) errors.push('Enter a valid 10-digit Indian mobile number.');
-
-  if (!DOCTORS.includes(body.doctor)) errors.push('Choose a doctor from the list.');
-  if (!TIMES.includes(body.time)) errors.push('Choose a time slot from the list.');
-
-  // Only today and the next DAYS_AHEAD - 1 days can be booked.
-  const allowedDates = [];
-  for (let i = 0; i < DAYS_AHEAD; i++) {
-    const d = new Date();
-    d.setDate(d.getDate() + i);
-    allowedDates.push(ymd(d));
-  }
-  if (!allowedDates.includes(body.date)) {
-    errors.push('Choose a date within the next week.');
-  } else if (body.date === allowedDates[0] && TIMES.includes(body.time)) {
-    const now = new Date();
-    const nowHHMM = String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
-    if (body.time <= nowHHMM) errors.push('That time has already passed today. Pick a later slot.');
-  }
-
-  return { errors, booking: { doctor: body.doctor, date: body.date, time: body.time, name, mobile } };
-}
 
 // ============================================================
 // 5. RATE LIMIT: at most RATE_LIMIT.max attempts per IP per window
@@ -274,6 +235,10 @@ async function handleBooking(req, res) {
 
   console.log(`Booked ${saved.id}`);                // log the ID only: names and phone numbers are patient data
   sendJson(res, 201, { id: saved.id });
+
+  // The booking is already saved and answered, so the patient never waits for Telegram.
+  // sendBookingAlert never rejects: a failure is logged (without secrets) and the booking stands.
+  if (TELEGRAM) telegram.sendBookingAlert(saved, { config: TELEGRAM });
 }
 
 // ============================================================
@@ -332,4 +297,5 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, () => {
   console.log(`Clinic site on http://localhost:${PORT}`);
   console.log(ADMIN_TOKEN ? 'Admin list is ON (GET /api/appointments with the token).' : 'Admin list is OFF (set ADMIN_TOKEN to turn it on).');
+  console.log(TELEGRAM ? 'Telegram alerts are ON.' : 'Telegram alerts are OFF (set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID to turn them on).');
 });
