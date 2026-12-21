@@ -28,7 +28,8 @@ function freePort() {
 }
 
 // Starts a server for one test and returns its URL. t.after shuts it down even if the test fails.
-async function startServer(t, { adminToken = ADMIN_TOKEN } = {}) {
+// env adds settings; output (an object) collects what the server prints, in output.stdout and output.stderr.
+async function startServer(t, { adminToken = ADMIN_TOKEN, env = {}, output = {} } = {}) {
   const site = fs.mkdtempSync(path.join(os.tmpdir(), 'clinic-test-'));
   let child;
   t.after(async () => {
@@ -37,18 +38,26 @@ async function startServer(t, { adminToken = ADMIN_TOKEN } = {}) {
   });
 
   fs.mkdirSync(path.join(site, 'server'));
-  for (const file of ['server.js', 'validate.js']) {
+  for (const file of ['server.js', 'validate.js', 'telegram.js']) {
     fs.copyFileSync(path.join(__dirname, file), path.join(site, 'server', file));
   }
   fs.writeFileSync(path.join(site, 'index.html'), '<h1>Test clinic</h1>');
 
   const port = await freePort();
   child = spawn(process.execPath, [path.join(site, 'server', 'server.js')], {
-    env: { ...process.env, PORT: String(port), ADMIN_TOKEN: adminToken },
+    env: {
+      ...process.env,
+      // Never reach the real Telegram from a test, even if your shell has these set
+      TELEGRAM_BOT_TOKEN: '', TELEGRAM_CHAT_ID: '', TELEGRAM_API_BASE: '',
+      PORT: String(port), ADMIN_TOKEN: adminToken, ...env,
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let problems = '';
-  child.stderr.on('data', (text) => { problems += text; });
+  output.stdout = '';
+  output.stderr = '';
+  child.stderr.on('data', (text) => { problems += text; output.stderr += text; });
+  child.stdout.on('data', (text) => { output.stdout += text; });
   await new Promise((ready, reject) => {
     child.stdout.on('data', (text) => { if (String(text).includes('Clinic site on')) ready(); });
     child.once('error', reject);
@@ -222,5 +231,88 @@ describe('website files', { timeout: 60000 }, () => {
   test('never sends the server\'s own code', async (t) => {
     const url = await startServer(t);
     assert.equal((await fetch(`${url}/server/server.js`)).status, 403);
+  });
+});
+
+// ------------------------------------------------------------
+// Telegram alerts, against a fake Telegram on localhost
+// ------------------------------------------------------------
+const http = require('node:http');
+const BOT_TOKEN = '123456789:fake-token-for-tests-only';
+
+// A fake Telegram that answers every request with `status` and remembers what it was sent.
+async function startFakeTelegram(t, status) {
+  const received = [];
+  const fake = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      received.push({ url: req.url, body: JSON.parse(body) });
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(status === 200 ? { ok: true } : { ok: false, description: 'Bad Request: chat not found' }));
+    });
+  });
+  await new Promise((ready) => fake.listen(0, ready));
+  t.after(() => new Promise((done) => fake.close(done)));
+  return { base: `http://localhost:${fake.address().port}`, received };
+}
+
+function telegramEnv(base) {
+  return { TELEGRAM_BOT_TOKEN: BOT_TOKEN, TELEGRAM_CHAT_ID: '42', TELEGRAM_API_BASE: base };
+}
+
+// Wait until check() is true, for up to 5 seconds.
+async function eventually(check) {
+  for (let i = 0; i < 100 && !check(); i++) await new Promise((r) => setTimeout(r, 50));
+  assert.ok(check(), 'gave up waiting');
+}
+
+describe('Telegram alert', { timeout: 60000 }, () => {
+  test('sends name, doctor, date and only the last 4 digits of the mobile', async (t) => {
+    const telegram = await startFakeTelegram(t, 200);
+    const url = await startServer(t, { env: telegramEnv(telegram.base) });
+    const booking = validBooking();
+    assert.equal((await post(url, booking)).status, 201);
+
+    await eventually(() => telegram.received.length === 1);
+    const [{ url: path, body }] = telegram.received;
+    assert.equal(path, `/bot${BOT_TOKEN}/sendMessage`);
+    assert.equal(body.chat_id, '42');
+    assert.equal(body.text, `New enquiry: Asha Rao, Dr. Doctor Name, ${booking.date} (mobile ending 3210)`);
+    assert.doesNotMatch(JSON.stringify(body), /98765/);
+  });
+
+  test('still saves the booking and answers 201 when Telegram refuses it', async (t) => {
+    const telegram = await startFakeTelegram(t, 400);
+    const output = {};
+    const url = await startServer(t, { env: telegramEnv(telegram.base), output });
+    const res = await post(url, validBooking());
+    assert.equal(res.status, 201);
+    const { id } = await res.json();
+
+    await eventually(() => output.stderr.includes('Telegram alert failed'));
+    assert.match(output.stderr, new RegExp(`Telegram alert failed for ${id}: HTTP 400 \\(Bad Request: chat not found\\)`));
+    assert.doesNotMatch(output.stderr, /fake-token|Asha|9876543210/);
+    assert.equal((await savedBookings(url)).length, 1);
+  });
+
+  test('still saves the booking and answers 201 when Telegram cannot be reached', async (t) => {
+    const output = {};
+    const closedPort = await freePort();             // nothing is listening here
+    const url = await startServer(t, { env: telegramEnv(`http://localhost:${closedPort}`), output });
+    const res = await post(url, validBooking());
+    assert.equal(res.status, 201);
+
+    await eventually(() => output.stderr.includes('Telegram alert failed'));
+    assert.match(output.stderr, /network error ECONNREFUSED/);
+    assert.doesNotMatch(output.stderr, /fake-token|Asha|9876543210/);
+    assert.equal((await savedBookings(url)).length, 1);
+  });
+
+  test('is off, and says so, when the token is not set', async (t) => {
+    const output = {};
+    const url = await startServer(t, { output });
+    assert.equal((await post(url, validBooking())).status, 201);
+    assert.match(output.stdout, /Telegram alerts are OFF/);
   });
 });
