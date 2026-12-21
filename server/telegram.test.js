@@ -60,39 +60,80 @@ describe('sending', () => {
 });
 
 describe('failures: never throws, logs without secrets', () => {
+  // Runs a failing send with 1 ms waits between tries. Returns the one log line and how many tries were made.
   async function failWith(fetchImpl, timeoutMs) {
     const logger = fakeLogger();
-    const ok = await sendBookingAlert(BOOKING, { config: CONFIG, fetchImpl, logger, timeoutMs });
+    let calls = 0;
+    const counted = (...args) => { calls++; return fetchImpl(...args); };
+    const ok = await sendBookingAlert(BOOKING, { config: CONFIG, fetchImpl: counted, logger, timeoutMs, baseDelayMs: 1 });
     assert.equal(ok, false);
-    assert.equal(logger.lines.length, 1);
+    assert.equal(logger.lines.length, 1, 'one log line for the final failure, not one per try');
     assert.doesNotMatch(logger.lines[0], /secret-token|Asha|9876543210|api\.telegram\.org/);
-    return logger.lines[0];
+    return { line: logger.lines[0], calls };
   }
 
-  test('an HTTP error from Telegram', async () => {
-    const line = await failWith(async () =>
+  test('an HTTP 4xx error from Telegram: no retry', async () => {
+    const { line, calls } = await failWith(async () =>
       new Response('{"ok":false,"description":"Unauthorized"}', { status: 401 }));
     assert.equal(line, 'Telegram alert failed for APT-261230-ABCDE: HTTP 401 (Unauthorized)');
+    assert.equal(calls, 1);
   });
 
-  test('a network error, even one whose message holds the URL', async () => {
-    const line = await failWith(async (url) => {
+  test('an HTTP 5xx error every time: 3 tries, then logged', async () => {
+    const { line, calls } = await failWith(async () =>
+      new Response('{"ok":false,"description":"Internal Server Error"}', { status: 500 }));
+    assert.equal(line, 'Telegram alert failed for APT-261230-ABCDE: HTTP 500 (Internal Server Error)');
+    assert.equal(calls, 3);
+  });
+
+  test('a network error, even one whose message holds the URL: 3 tries, then logged', async () => {
+    const { line, calls } = await failWith(async (url) => {
       throw new TypeError(`fetch failed for ${url}`, { cause: Object.assign(new Error(`connect ${url}`), { code: 'ENOTFOUND' }) });
     });
     assert.equal(line, 'Telegram alert failed for APT-261230-ABCDE: network error ENOTFOUND');
+    assert.equal(calls, 3);
   });
 
-  test('no answer before the timeout', async () => {
+  test('no answer before the timeout: each try times out, 3 tries, then logged', async () => {
     const started = Date.now();
-    // A Telegram that never answers: the request ends only when the timeout aborts it
-    const line = await failWith((url, { signal }) => new Promise((_, reject) => {
+    // A Telegram that never answers: each request ends only when its timeout aborts it
+    const { line, calls } = await failWith((url, { signal }) => new Promise((_, reject) => {
       signal.addEventListener('abort', () => reject(signal.reason));
     }), 100);
     assert.equal(line, 'Telegram alert failed for APT-261230-ABCDE: no answer within 0.1 s');
-    assert.ok(Date.now() - started < 2000, 'should give up at the timeout, not later');
+    assert.equal(calls, 3);
+    assert.ok(Date.now() - started < 2000, 'should give up after 3 short timeouts, not later');
   });
 
-  test('uses a 5 second timeout by default', () => {
+  test('uses a 5 second timeout per try and 3 tries by default', () => {
     assert.equal(require('./telegram.js').DEFAULT_TIMEOUT_MS, 5000);
+    assert.equal(require('./telegram.js').DEFAULT_TRIES, 3);
+  });
+});
+
+describe('retrying', () => {
+  test('a 503, then success: sent on the second try, nothing logged', async () => {
+    const logger = fakeLogger();
+    const answers = [503, 200];
+    let calls = 0;
+    const ok = await sendBookingAlert(BOOKING, {
+      config: CONFIG, logger, baseDelayMs: 1,
+      fetchImpl: async () => new Response('{}', { status: answers[calls++] }),
+    });
+    assert.equal(ok, true);
+    assert.equal(calls, 2);
+    assert.deepEqual(logger.lines, []);
+  });
+
+  test('a timed-out try is retried, and the retry succeeds', async () => {
+    let calls = 0;
+    const ok = await sendBookingAlert(BOOKING, {
+      config: CONFIG, logger: fakeLogger(), baseDelayMs: 1, timeoutMs: 50,
+      fetchImpl: (url, { signal }) => (++calls === 1
+        ? new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)))
+        : Promise.resolve(new Response('{}', { status: 200 }))),
+    });
+    assert.equal(ok, true);
+    assert.equal(calls, 2);
   });
 });

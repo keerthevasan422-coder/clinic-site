@@ -5,10 +5,18 @@
 // It never throws and never rejects: a Telegram problem must not lose or fail a booking.
 // Failures are logged with the booking ID and a short reason only. The bot token is part of the
 // request URL, so neither the URL nor raw error text is ever logged.
+//
+// A temporary problem (no answer, 429, 5xx) is tried up to 3 times, waiting 1 s and then 2 s
+// between tries (see fetch-with-retry.js). Each try gives up after 5 s. A 4xx like a wrong token
+// or chat ID is not retried. If a try reached Telegram but its answer was lost, a retry can
+// send the alert twice: a rare duplicate is better than a missed booking.
 
 'use strict';
 
-const DEFAULT_TIMEOUT_MS = 5000;
+const { fetchWithRetry } = require('./fetch-with-retry.js');
+
+const DEFAULT_TIMEOUT_MS = 5000;                   // per try
+const DEFAULT_TRIES = 3;
 const DEFAULT_API_BASE = 'https://api.telegram.org';
 
 // "New enquiry: Asha Rao, Dr. Doctor Name, 2026-12-30 (mobile ending 3210)"
@@ -41,19 +49,20 @@ async function sendBookingAlert(booking, {
   config = configFromEnv(),
   fetchImpl = globalThis.fetch,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  tries = DEFAULT_TRIES,
+  baseDelayMs,                                     // for tests: shorter waits between tries
   logger = console,
 } = {}) {
   if (!config) return false;                       // alerts are off: nothing to do
 
   const id = booking && booking.id ? booking.id : 'unknown booking';
   try {
-    const res = await fetchImpl(`${config.apiBase}/bot${config.token}/sendMessage`, {
+    const res = await fetchWithRetry(`${config.apiBase}/bot${config.token}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       // Plain text (no parse_mode), so a name with * or _ or < can't break the message
       body: JSON.stringify({ chat_id: config.chatId, text: bookingMessage(booking) }),
-      signal: AbortSignal.timeout(timeoutMs),      // gives up after timeoutMs, even if Telegram never answers
-    });
+    }, tries, { attemptTimeoutMs: timeoutMs, baseDelayMs, fetchImpl });   // each try gives up after timeoutMs
     if (res.ok) return true;
     // Telegram's own error text ("Bad Request: chat not found") never contains the token
     let detail = '';
@@ -66,4 +75,4 @@ async function sendBookingAlert(booking, {
   }
 }
 
-module.exports = { sendBookingAlert, bookingMessage, configFromEnv, DEFAULT_TIMEOUT_MS };
+module.exports = { sendBookingAlert, bookingMessage, configFromEnv, DEFAULT_TIMEOUT_MS, DEFAULT_TRIES };

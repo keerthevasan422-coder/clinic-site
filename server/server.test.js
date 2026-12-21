@@ -38,7 +38,7 @@ async function startServer(t, { adminToken = ADMIN_TOKEN, env = {}, output = {} 
   });
 
   fs.mkdirSync(path.join(site, 'server'));
-  for (const file of ['server.js', 'validate.js', 'telegram.js']) {
+  for (const file of ['server.js', 'validate.js', 'telegram.js', 'fetch-with-retry.js']) {
     fs.copyFileSync(path.join(__dirname, file), path.join(site, 'server', file));
   }
   fs.writeFileSync(path.join(site, 'index.html'), '<h1>Test clinic</h1>');
@@ -240,20 +240,23 @@ describe('website files', { timeout: 60000 }, () => {
 const http = require('node:http');
 const BOT_TOKEN = '123456789:fake-token-for-tests-only';
 
-// A fake Telegram that answers every request with `status` and remembers what it was sent.
-async function startFakeTelegram(t, status) {
+// A fake Telegram that remembers what it was sent. statuses can be one status for every request,
+// or a list: one per request, repeating the last one when the list runs out.
+async function startFakeTelegram(t, statuses) {
+  const list = [].concat(statuses);
   const received = [];
   const fake = http.createServer((req, res) => {
     let body = '';
     req.on('data', (chunk) => { body += chunk; });
     req.on('end', () => {
       received.push({ url: req.url, body: JSON.parse(body) });
-      res.writeHead(status, { 'Content-Type': 'application/json' });
+      const status = list[Math.min(received.length, list.length) - 1];
+      res.writeHead(status, { 'Content-Type': 'application/json', Connection: 'close' });
       res.end(JSON.stringify(status === 200 ? { ok: true } : { ok: false, description: 'Bad Request: chat not found' }));
     });
   });
   await new Promise((ready) => fake.listen(0, ready));
-  t.after(() => new Promise((done) => fake.close(done)));
+  t.after(() => new Promise((done) => { fake.closeAllConnections(); fake.close(done); }));
   return { base: `http://localhost:${fake.address().port}`, received };
 }
 
@@ -261,9 +264,9 @@ function telegramEnv(base) {
   return { TELEGRAM_BOT_TOKEN: BOT_TOKEN, TELEGRAM_CHAT_ID: '42', TELEGRAM_API_BASE: base };
 }
 
-// Wait until check() is true, for up to 5 seconds.
+// Wait until check() is true, for up to 10 seconds (the server waits 1 s + 2 s between Telegram tries).
 async function eventually(check) {
-  for (let i = 0; i < 100 && !check(); i++) await new Promise((r) => setTimeout(r, 50));
+  for (let i = 0; i < 200 && !check(); i++) await new Promise((r) => setTimeout(r, 50));
   assert.ok(check(), 'gave up waiting');
 }
 
@@ -294,6 +297,22 @@ describe('Telegram alert', { timeout: 60000 }, () => {
     assert.match(output.stderr, new RegExp(`Telegram alert failed for ${id}: HTTP 400 \\(Bad Request: chat not found\\)`));
     assert.doesNotMatch(output.stderr, /fake-token|Asha|9876543210/);
     assert.equal((await savedBookings(url)).length, 1);
+    assert.equal(telegram.received.length, 1, 'a 400 is not retried');
+  });
+
+  test('retries when Telegram has a temporary problem, without making the patient wait', async (t) => {
+    const telegram = await startFakeTelegram(t, [503, 200]);
+    const output = {};
+    const url = await startServer(t, { env: telegramEnv(telegram.base), output });
+    const started = Date.now();
+    const res = await post(url, validBooking());
+    assert.equal(res.status, 201);
+    assert.ok(Date.now() - started < 900, 'the reply should not wait for the 1 s retry');
+
+    await eventually(() => telegram.received.length === 2);
+    assert.deepEqual(telegram.received[0].body, telegram.received[1].body);   // the same message, sent again
+    await new Promise((r) => setTimeout(r, 200));
+    assert.doesNotMatch(output.stderr, /Telegram alert failed/);
   });
 
   test('still saves the booking and answers 201 when Telegram cannot be reached', async (t) => {
