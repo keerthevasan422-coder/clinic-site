@@ -16,7 +16,7 @@
  * "spam" frees the slot too.
  */
 
-// ---------- Settings: DOCTORS, TIMES and DAYS_AHEAD must match index.html ----------
+// ---------- Settings: DOCTORS, TIMES, DAYS_AHEAD and SUNDAY_CLOSES must match index.html ----------
 const SHEET_NAME = 'Appointments';
 const HEADERS = ['id', 'created_at', 'status', 'doctor', 'date', 'time', 'name', 'mobile'];
 const STATUSES = ['new', 'contacted', 'booked', 'done', 'spam', 'cancelled'];
@@ -26,6 +26,7 @@ const DOCTORS = ['Dr. Doctor Name', 'Dr. Second Doctor'];
 const TIMES = ['09:30', '09:45', '10:00', '10:30', '11:15', '12:00',
                '17:00', '17:30', '18:15', '19:00', '19:45', '20:15'];
 const DAYS_AHEAD = 7;                 // today + the next 6 days
+const SUNDAY_CLOSES = '13:00';        // Sunday slots must start before this
 const MAX_UPCOMING_PER_MOBILE = 4;    // one number can't fill the whole calendar
 const TIMEZONE = 'Asia/Kolkata';
 const LOCK_WAIT_MS = 10000;
@@ -187,9 +188,16 @@ function validate_(data, now) {
     allowedDates.push(today_(new Date(now.getTime() + i * 24 * 60 * 60 * 1000)));
   }
   if (!allowedDates.includes(data.date)) return { error: 'Choose a date within the next week.' };
+  // A plain "2027-01-03" is read as UTC, so ask for the UTC weekday
+  if (data.time >= SUNDAY_CLOSES && new Date(data.date).getUTCDay() === 0) {
+    return { error: 'The clinic closes at 1 PM on Sundays. Pick a morning slot.' };
+  }
   if (data.date === allowedDates[0] && data.time <= Utilities.formatDate(now, TIMEZONE, 'HH:mm')) {
     return { error: 'That time has already passed today. Pick a later slot.' };
   }
+
+  // Only a real true counts: "false", "yes" and 1 are not consent.
+  if (data.consent !== true) return { error: 'Please agree to the clinic using your details for this booking.' };
 
   return { booking: { doctor: data.doctor, date: data.date, time: data.time, name: name, mobile: mobile } };
 }

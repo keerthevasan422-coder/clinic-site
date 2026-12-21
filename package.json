@@ -1,0 +1,11 @@
+{
+  "name": "clinic-site",
+  "private": true,
+  "engines": {
+    "node": ">=20.6.0"
+  },
+  "scripts": {
+    "start": "node --env-file=.env server/server.js",
+    "test": "node --test \"server/*.test.js\""
+  }
+}

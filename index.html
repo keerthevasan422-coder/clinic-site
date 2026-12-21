@@ -296,6 +296,8 @@
       border: 1px solid var(--navy-200); border-radius: 12px; font: inherit; font-weight: 400;
     }
     .field input:focus { outline: none; border-color: var(--teal-600); box-shadow: 0 0 0 4px rgba(12,131,126,.15); }
+    .consent { margin-top: 16px; min-height: 44px; display: flex; align-items: center; gap: 10px; font-size: 14px; line-height: 1.5; color: var(--navy-700); cursor: pointer; }
+    .consent input { flex: none; width: 20px; height: 20px; accent-color: var(--teal-600); }
     .form-hint { margin-top: 12px; min-height: 20px; font-size: 13px; color: var(--danger); }
     /* Honeypot: off-screen for people and screen readers; bots that fill every field still see it */
     .hp-field { position: absolute; left: -9999px; width: 1px; height: 1px; overflow: hidden; }
@@ -519,6 +521,10 @@
                 <input id="patientMobile" type="tel" inputmode="numeric" placeholder="98765 43210" autocomplete="tel-national">
               </label>
             </div>
+            <label class="consent">
+              <input id="patientConsent" type="checkbox" autocomplete="off">
+              <span>I agree to the clinic using these details for this booking.</span>
+            </label>
             <!-- Honeypot: hidden from people. A bot that fills in every field fills this too, and the server ignores that booking. -->
             <div class="hp-field" aria-hidden="true">
               <label>Website <input id="website" name="website" tabindex="-1" autocomplete="off"></label>
@@ -529,7 +535,7 @@
 
           <!-- Success message -->
           <div class="success" id="bookingSuccess" hidden aria-live="polite">
-            <h3>Appointment request received</h3>
+            <h3 id="successHeading" tabindex="-1">Appointment request received</h3>
             <p class="success-summary" id="successSummary"></p>
             <div class="id-box">
               <small>Your appointment ID</small>
@@ -595,6 +601,8 @@
     const TIMES = ["09:30", "09:45", "10:00", "10:30", "11:15", "12:00",
                    "17:00", "17:30", "18:15", "19:00", "19:45", "20:15"];
     const DAYS_AHEAD = 7;
+    const SUNDAY_CLOSES = "13:00";   // on Sundays, only slots that start before this are shown
+    const BOOKING_TIMEOUT_MS = 25000;   // stop waiting for an answer after 25 seconds
 
     // ---------- Booking state ----------
     const state = { doctor: 0, day: 1, slot: -1 };
@@ -654,7 +662,9 @@
       // Time slots
       const slotList = $("slotList");
       slotList.innerHTML = "";
+      const isSunday = dates[state.day].getDay() === 0;
       TIMES.forEach((t, i) => {
+        if (isSunday && t >= SUNDAY_CLOSES) return;
         slotList.appendChild(makeChip(formatTime(t), state.slot === i, () => { state.slot = i; render(); }));
       });
 
@@ -669,12 +679,14 @@
       if (state.slot < 0) hint = "Choose a time slot.";
       else if (name.length < 2) hint = "Enter the patient's full name.";
       else if (!isValidMobile(mobile)) hint = "Enter a valid 10-digit Indian mobile number.";
+      else if (!$("patientConsent").checked) hint = "Please agree to the clinic using your details for this booking.";
       $("formHint").textContent = hint;
       $("bookBtn").disabled = hint !== "";
     }
 
     $("patientName").addEventListener("input", validate);
     $("patientMobile").addEventListener("input", validate);
+    $("patientConsent").addEventListener("change", validate);
 
     // Date -> "2026-12-19" in the visitor's local calendar
     function toYmd(d) {
@@ -687,6 +699,9 @@
         DOCTORS[state.doctor] + " · " + date.toDateString() + " · " + formatTime(TIMES[state.slot]);
       $("bookingForm").hidden = true;
       $("bookingSuccess").hidden = false;
+      // The form was much taller than this message, so bring the message into view
+      $("successHeading").focus({ preventScroll: true });
+      $("bookingSuccess").scrollIntoView({ block: "center" });
     }
 
     // Send the booking to the Google Sheet through Apps Script
@@ -698,24 +713,30 @@
         time: TIMES[state.slot],
         name: $("patientName").value.trim(),
         mobile: $("patientMobile").value,
+        consent: $("patientConsent").checked,
         website: $("website").value,          // honeypot: stays empty for people
       };
       $("bookBtn").disabled = true;
       $("formHint").textContent = "Booking…";
 
       let data;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), BOOKING_TIMEOUT_MS);
       try {
         const res = await fetch(BOOKING_URL, {
           method: "POST",
           // text/plain avoids a CORS preflight (OPTIONS) request, which Apps Script can't answer
           headers: { "Content-Type": "text/plain;charset=utf-8" },
           body: JSON.stringify(booking),
+          signal: controller.signal,
         });
         data = await res.json();
       } catch {
         $("formHint").textContent = "We couldn't confirm your booking. Please call the clinic to check.";
         $("bookBtn").disabled = false;
         return;
+      } finally {
+        clearTimeout(timer);
       }
 
       // Apps Script always answers HTTP 200, so check "ok" instead of the status
@@ -731,6 +752,7 @@
       state.slot = -1;
       $("patientName").value = "";
       $("patientMobile").value = "";
+      $("patientConsent").checked = false;   // the next patient must agree for themselves
       $("bookingSuccess").hidden = true;
       $("bookingForm").hidden = false;
       render();
